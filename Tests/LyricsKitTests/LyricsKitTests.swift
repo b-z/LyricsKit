@@ -21,4 +21,35 @@ final class LyricsKitTests: XCTestCase {
     func testManager() {
         _test(provider: LyricsProviders.Group())
     }
+    
+    func testLRCLIB() {
+        let provider = LyricsProviders.LRCLIB()
+        var lyrics: [Lyrics] = []
+        let done = expectation(description: "search finished")
+        let request = LyricsSearchRequest(searchTerm: .info(title: "怪物", artist: "YOASOBI"), duration: 206)
+        let cancelable = provider.lyricsPublisher(request: request)
+            .collect()
+            .sink { lyrics = $0; done.fulfill() }
+        waitForExpectations(timeout: 20)
+        cancelable.cancel()
+        XCTAssertFalse(lyrics.isEmpty)
+        let first = lyrics.first!
+        XCTAssertGreaterThan(first.lines.count, 10)
+        XCTAssertEqual(first.metadata.service, .lrclib)
+        XCTAssertLessThanOrEqual(abs((first.length ?? 0) - 206), 5)
+    }
+    
+    func testLRCLIBKeywordFallback() {
+        let provider = LyricsProviders.LRCLIB()
+        var lyrics: [Lyrics] = []
+        let done = expectation(description: "search finished")
+        // 歌手名写成别的形式，精确字段搜不到时应退回关键词搜索
+        let request = LyricsSearchRequest(searchTerm: .info(title: "青花瓷", artist: "Jay Chou 周杰伦"), duration: 0)
+        let cancelable = provider.lyricsPublisher(request: request)
+            .collect()
+            .sink { lyrics = $0; done.fulfill() }
+        waitForExpectations(timeout: 20)
+        cancelable.cancel()
+        XCTAssertFalse(lyrics.isEmpty)
+    }
 }
