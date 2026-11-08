@@ -26,7 +26,10 @@ extension Lyrics {
         if let quality = metadata.quality {
             return quality
         }
-        var quality = 1 - pow((qualityMixBound - artistQuality) * (qualityMixBound - titleQuality) * (qualityMixBound - durationQuality), 0.3333)
+        // Exact matches use factors above qualityMixBound (e.g. 1.5); one such factor makes the product
+        // negative and pow(_, 1/3) returns NaN, which breaks sorting. Cap each factor at 1.
+        let factors = [artistQuality, titleQuality, durationQuality].map { qualityMixBound - min($0, 1) }
+        var quality = 1 - pow(factors.reduce(1, *), 0.3333)
         if metadata.hasTranslation {
             quality += translationBonus
         }

@@ -52,4 +52,15 @@ final class LyricsKitTests: XCTestCase {
         cancelable.cancel()
         XCTAssertFalse(lyrics.isEmpty)
     }
+    
+    func testQualityIsNeverNaN() {
+        // Exact title + different artist spelling used to give NaN.
+        let lrc = Lyrics("[00:01.00]a\n[00:02.00]b")!
+        lrc.idTags[.title] = "La Vie simplement"
+        lrc.idTags[.artist] = "Mickaël Miro"
+        lrc.length = 186
+        lrc.metadata.request = LyricsSearchRequest(searchTerm: .info(title: "La Vie simplement", artist: "Mickael Miro"), duration: 186)
+        XCTAssertFalse(lrc.quality.isNaN)
+        XCTAssertGreaterThan(lrc.quality, 0.5)
+    }
 }
