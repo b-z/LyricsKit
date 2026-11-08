@@ -63,4 +63,55 @@ final class LyricsKitTests: XCTestCase {
         XCTAssertFalse(lrc.quality.isNaN)
         XCTAssertGreaterThan(lrc.quality, 0.5)
     }
+    
+    private func candidate(_ title: String, _ artist: String, _ length: Double, translation: Bool = false,
+                           request: LyricsSearchRequest) -> Lyrics {
+        let lrc = Lyrics(translation ? "[00:01.00]a\n[tr:zh-Hans]甲\n[00:02.00]b" : "[00:01.00]a\n[00:02.00]b")!
+        lrc.idTags[.title] = title
+        lrc.idTags[.artist] = artist
+        lrc.length = length
+        lrc.metadata.request = request
+        return lrc
+    }
+    
+    func testExactArtistBeatsTranslationBonus() {
+        let req = LyricsSearchRequest(searchTerm: .info(title: "Moon River", artist: "David Davidson"), duration: 160)
+        let other = candidate("Moon River", "Andrea Ross", 158, translation: true, request: req)
+        let right = candidate("11. Moon River", "David Davidson", 160, request: req)
+        XCTAssertGreaterThan(right.quality, other.quality)
+        XCTAssertTrue(right.isGoodEnoughForAutoSelection)
+    }
+    
+    func testUnrelatedResultsAreNotAutoSelected() {
+        let req = LyricsSearchRequest(searchTerm: .info(title: "Nevertheless", artist: "Yaffle和Friday Night Plans"), duration: 200)
+        let show = candidate("Light和night该怎么区分？ (节目)", "卡卡课堂Jessica", 300, request: req)
+        let poem = candidate("韦礼安读《Love and the Gentle Heart》(节目)", "遇见诗", 300, request: req)
+        XCTAssertEqual(show.quality, 0)
+        XCTAssertFalse(show.isGoodEnoughForAutoSelection)
+        XCTAssertFalse(poem.isGoodEnoughForAutoSelection)
+        // A different song with the same artist is not good enough either.
+        XCTAssertFalse(candidate("Another Song", "Yaffle", 200, request: req).isGoodEnoughForAutoSelection)
+    }
+    
+    func testMultipleArtistsAreSplit() {
+        let req = LyricsSearchRequest(searchTerm: .info(title: "Nevertheless", artist: "Yaffle和Friday Night Plans"), duration: 200)
+        let right = candidate("Nevertheless", "Friday Night Plans", 201, request: req)
+        XCTAssertEqual(right.artistScore, 1)
+        XCTAssertTrue(right.isGoodEnoughForAutoSelection)
+    }
+    
+    func testTranslatedArtistAcceptedWhenDurationMatches() {
+        let req = LyricsSearchRequest(searchTerm: .info(title: "혜화동", artist: "动物园"), duration: 216)
+        XCTAssertTrue(candidate("혜화동", "Zoo", 217, request: req).isGoodEnoughForAutoSelection)
+        XCTAssertFalse(candidate("혜화동", "Zoo", 256, request: req).isGoodEnoughForAutoSelection)
+    }
+    
+    func testTitleNormalization() {
+        XCTAssertEqual(normalizedTitle("11. Moon River"), "moonriver")
+        XCTAssertEqual(normalizedTitle("Moon River (Remastered 2009)"), "moonriver")
+        XCTAssertEqual(normalizedTitle("La Vie Simplement - Live"), "laviesimplement")
+        XCTAssertEqual(normalizedTitle("Café feat. Someone"), "cafe")
+        XCTAssertEqual(splitArtists("Yaffle和Friday Night Plans"), ["yaffle", "fridaynightplans"])
+        XCTAssertEqual(splitArtists("A & B feat. C"), ["a", "b", "c"])
+    }
 }

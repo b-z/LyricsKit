@@ -10,15 +10,14 @@
 import Foundation
 import LyricsCore
 
-private let translationBonus = 0.1
-private let inlineTimeTagBonus = 0.1
-private let matchedArtistFactor = 1.3
-private let matchedTitleFactor = 1.5
-private let noArtistFactor = 0.8
-private let noTitleFactor = 0.8
-private let noDurationFactor = 0.8
-private let minimalDurationQuality = 0.5
-private let qualityMixBound = 1.05
+// Scoring: weighted sum of title / artist / duration similarity, each in 0...1.
+// (The previous formula multiplied the factors under a cube root, so one near-perfect factor
+// dominated, and the +0.1 translation bonus outweighed an exact artist match.)
+private let titleWeight = 0.45
+private let artistWeight = 0.35
+private let durationWeight = 0.20
+private let translationBonus = 0.02
+private let inlineTimeTagBonus = 0.02
 
 extension Lyrics {
     
@@ -26,18 +25,35 @@ extension Lyrics {
         if let quality = metadata.quality {
             return quality
         }
-        // Exact matches use factors above qualityMixBound (e.g. 1.5); one such factor makes the product
-        // negative and pow(_, 1/3) returns NaN, which breaks sorting. Cap each factor at 1.
-        let factors = [artistQuality, titleQuality, durationQuality].map { qualityMixBound - min($0, 1) }
-        var quality = 1 - pow(factors.reduce(1, *), 0.3333)
-        if metadata.hasTranslation {
-            quality += translationBonus
-        }
-        if metadata.attachmentTags.contains(.timetag) {
-            quality += inlineTimeTagBonus
+        var quality: Double
+        if isNonSongContent {
+            quality = 0
+        } else {
+            quality = titleWeight * titleScore + artistWeight * artistScore + durationWeight * durationScore
+            if metadata.hasTranslation {
+                quality += translationBonus
+            }
+            if metadata.attachmentTags.contains(.timetag) {
+                quality += inlineTimeTagBonus
+            }
         }
         metadata.quality = quality
         return quality
+    }
+    
+    /// Whether these lyrics are a good enough match to be applied automatically (without the user
+    /// picking them). Wrong lyrics are worse than none: require a matching title, plus either a
+    /// matching artist or a matching duration (artist names are often written differently,
+    /// e.g. translated or romanized).
+    public var isGoodEnoughForAutoSelection: Bool {
+        guard !isNonSongContent else { return false }
+        return titleScore >= 0.75 && (artistScore >= 0.6 || durationScore >= 0.9)
+    }
+    
+    /// Talk shows, audiobooks etc. that some sources (QQ Music) return for keyword searches.
+    private var isNonSongContent: Bool {
+        let text = [idTags[.title], idTags[.album]].compactMap { $0 }.joined(separator: " ")
+        return ["(节目)", "（节目）", "节目)", "有声书", "(有声"].contains { text.contains($0) }
     }
     
     public func isMatched() -> Bool {
@@ -57,45 +73,102 @@ extension Lyrics {
         }
     }
     
-    private var artistQuality: Double {
-        guard let artist = idTags[.artist] else { return noArtistFactor }
-        switch metadata.request?.searchTerm {
-        case let .info(_, searchArtist)?:
-            if artist == searchArtist { return matchedArtistFactor }
-            return similarity(s1: artist, s2: searchArtist)
-        case let .keyword(keyword)?:
-            if keyword.contains(artist) { return matchedArtistFactor }
-            return similarity(s1: artist, in: keyword)
-        case nil:
-            return noArtistFactor
-        }
-    }
-    
-    private var titleQuality: Double {
-        guard let title = idTags[.title] else { return noTitleFactor }
+    /// 0...1. Titles are compared after removing track numbers, bracketed notes and "feat." parts.
+    var titleScore: Double {
+        guard let title = idTags[.title] else { return 0.5 }
         switch metadata.request?.searchTerm {
         case let .info(searchTitle, _)?:
-            if title == searchTitle { return matchedTitleFactor }
-            return similarity(s1: title, s2: searchTitle)
+            return nameSimilarity(normalizedTitle(title), normalizedTitle(searchTitle))
         case let .keyword(keyword)?:
-            if keyword.contains(title) { return matchedTitleFactor }
-            return similarity(s1: title, in: keyword)
+            let t = normalizedTitle(title)
+            return !t.isEmpty && normalized(keyword).contains(t) ? 0.9 : similarity(s1: title, in: keyword)
         case nil:
-            return noTitleFactor
+            return 0.5
         }
     }
     
-    private var durationQuality: Double {
-        guard let duration = length,
-            let searchDuration = metadata.request?.duration else {
-                return noDurationFactor
+    /// 0...1. Multiple artists ("A 和 B", "A & B", "A feat. B") are split; the best pair counts.
+    var artistScore: Double {
+        guard let artist = idTags[.artist], !artist.isEmpty else { return 0.5 }
+        let ours = splitArtists(artist)
+        switch metadata.request?.searchTerm {
+        case let .info(_, searchArtist)?:
+            var theirs = splitArtists(searchArtist)
+            if let all = metadata.request?.userInfo["artist"] {
+                theirs += splitArtists(all)
+            }
+            guard !theirs.isEmpty, !ours.isEmpty else { return 0.5 }
+            return ours.flatMap { a in theirs.map { nameSimilarity(a, $0) } }.max() ?? 0
+        case let .keyword(keyword)?:
+            let k = normalized(keyword)
+            return ours.contains { !$0.isEmpty && k.contains($0) } ? 1 : similarity(s1: artist, in: keyword)
+        case nil:
+            return 0.5
         }
-        let dt = searchDuration - duration
-        guard dt < 10 else {
-            return minimalDurationQuality
-        }
-        return 1 - pow(1 - (dt / 10), 2) * (1 - minimalDurationQuality)
     }
+    
+    /// 0...1. The same recording differs by a second or two between services.
+    var durationScore: Double {
+        guard let duration = length, duration > 0,
+            let searchDuration = metadata.request?.duration, searchDuration > 0 else {
+                return 0.5
+        }
+        let dt = abs(searchDuration - duration)
+        switch dt {
+        case ..<2.5: return 1
+        case ..<5: return 0.9
+        case ..<10: return 0.7
+        case ..<20: return 0.4
+        default: return 0.1
+        }
+    }
+}
+
+// MARK: - Normalization
+
+/// Lowercased, diacritics/width folded, only letters and digits kept.
+func normalized(_ s: String) -> String {
+    let folded = s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+    return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(Character.init))
+}
+
+private let trackNumberPrefix = try! NSRegularExpression(pattern: #"^\s*\d{1,3}\s*[.\-、:)）]\s*"#)
+private let bracketed = try! NSRegularExpression(pattern: #"[(\[（【「『<].*?[)\]）】」』>]"#)
+private let featPart = try! NSRegularExpression(pattern: #"\s(feat\.?|ft\.?|featuring|with)\s.*$"#, options: .caseInsensitive)
+private let dashSuffix = try! NSRegularExpression(pattern: #"\s+-\s+.*$"#)
+
+private func replacing(_ regex: NSRegularExpression, in s: String) -> String {
+    return regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+}
+
+/// "11. Moon River (Remastered) - Live feat. X" → "moonriver". Falls back to the plain
+/// normalized title when stripping would leave nothing.
+func normalizedTitle(_ title: String) -> String {
+    var s = replacing(trackNumberPrefix, in: title)
+    s = replacing(bracketed, in: s)
+    s = replacing(featPart, in: s)
+    s = replacing(dashSuffix, in: s)
+    let n = normalized(s)
+    return n.isEmpty ? normalized(title) : n
+}
+
+private let artistSeparators = try! NSRegularExpression(
+    pattern: #"\s*(?:和|与|、|,|，|&|＆|/|／|;|；|\s[x×]\s|\sfeat\.?\s|\sft\.?\s|\sfeaturing\s|\swith\s|\svs\.?\s)\s*"#,
+    options: .caseInsensitive)
+
+func splitArtists(_ artist: String) -> [String] {
+    let marked = artistSeparators.stringByReplacingMatches(in: artist, range: NSRange(artist.startIndex..., in: artist), withTemplate: "\u{1F}")
+    return marked.split(separator: "\u{1F}").map { normalized(String($0)) }.filter { !$0.isEmpty }
+}
+
+/// 1 for equal, 0.9 when one contains the other (and is not much shorter), else edit-distance ratio.
+private func nameSimilarity(_ a: String, _ b: String) -> Double {
+    guard !a.isEmpty, !b.isEmpty else { return 0 }
+    if a == b { return 1 }
+    let (short, long) = a.count <= b.count ? (a, b) : (b, a)
+    if long.contains(short) && Double(short.count) >= 0.6 * Double(long.count) { return 0.9 }
+    let dist = a.distance(to: b)
+    return max(0, 1 - Double(dist) / Double(max(a.count, b.count)))
 }
 
 private extension String {
