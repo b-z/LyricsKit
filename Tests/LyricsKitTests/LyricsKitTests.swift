@@ -114,4 +114,20 @@ final class LyricsKitTests: XCTestCase {
         XCTAssertEqual(splitArtists("Yaffle和Friday Night Plans"), ["yaffle", "fridaynightplans"])
         XCTAssertEqual(splitArtists("A & B feat. C"), ["a", "b", "c"])
     }
+    
+    func testDurationMismatchIsNotAutoSelected() {
+        let req = LyricsSearchRequest(searchTerm: .info(title: "Moon River", artist: "David Davidson"), duration: 160)
+        let live = candidate("Moon River (Live)", "David Davidson", 190, request: req)
+        let album = candidate("Moon River", "David Davidson", 161, request: req)
+        XCTAssertFalse(live.isGoodEnoughForAutoSelection)
+        XCTAssertTrue(album.isGoodEnoughForAutoSelection)
+        XCTAssertGreaterThan(album.quality, live.quality + 0.3)
+        XCTAssertLessThan(live.quality, 0.7)
+    }
+    
+    func testUnknownDurationFallsBackToArtist() {
+        let req = LyricsSearchRequest(searchTerm: .info(title: "Moon River", artist: "David Davidson"), duration: 0)
+        XCTAssertTrue(candidate("Moon River", "David Davidson", 190, request: req).isGoodEnoughForAutoSelection)
+        XCTAssertFalse(candidate("Moon River", "Andrea Ross", 190, request: req).isGoodEnoughForAutoSelection)
+    }
 }

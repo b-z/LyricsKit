@@ -13,9 +13,11 @@ import LyricsCore
 // Scoring: weighted sum of title / artist / duration similarity, each in 0...1.
 // (The previous formula multiplied the factors under a cube root, so one near-perfect factor
 // dominated, and the +0.1 translation bonus outweighed an exact artist match.)
-private let titleWeight = 0.45
-private let artistWeight = 0.35
-private let durationWeight = 0.20
+// Duration weighs a lot: lyrics from a different cut (live, MV, edit) are timed wrong even when
+// title and artist match.
+private let titleWeight = 0.40
+private let artistWeight = 0.25
+private let durationWeight = 0.35
 private let translationBonus = 0.02
 private let inlineTimeTagBonus = 0.02
 
@@ -42,12 +44,25 @@ extension Lyrics {
     }
     
     /// Whether these lyrics are a good enough match to be applied automatically (without the user
-    /// picking them). Wrong lyrics are worse than none: require a matching title, plus either a
-    /// matching artist or a matching duration (artist names are often written differently,
-    /// e.g. translated or romanized).
+    /// picking them). Wrong lyrics are worse than none:
+    /// - the title must match;
+    /// - when both durations are known they must be within 5 s (otherwise the timing is off);
+    /// - when a duration is unknown, the artist must match instead.
+    /// (Artist names are often written differently — translated, romanized — so a matching
+    /// duration is enough without a matching artist.)
     public var isGoodEnoughForAutoSelection: Bool {
-        guard !isNonSongContent else { return false }
-        return titleScore >= 0.75 && (artistScore >= 0.6 || durationScore >= 0.9)
+        guard !isNonSongContent, titleScore >= 0.75 else { return false }
+        if let dt = durationDifference {
+            return dt < 5
+        }
+        return artistScore >= 0.6
+    }
+    
+    /// Seconds between these lyrics' song length and the playing track's, if both are known.
+    var durationDifference: TimeInterval? {
+        guard let duration = length, duration > 0,
+              let searchDuration = metadata.request?.duration, searchDuration > 0 else { return nil }
+        return abs(searchDuration - duration)
     }
     
     /// Talk shows, audiobooks etc. that some sources (QQ Music) return for keyword searches.
@@ -109,17 +124,13 @@ extension Lyrics {
     
     /// 0...1. The same recording differs by a second or two between services.
     var durationScore: Double {
-        guard let duration = length, duration > 0,
-            let searchDuration = metadata.request?.duration, searchDuration > 0 else {
-                return 0.5
-        }
-        let dt = abs(searchDuration - duration)
+        guard let dt = durationDifference else { return 0.5 }
         switch dt {
         case ..<2.5: return 1
         case ..<5: return 0.9
         case ..<10: return 0.7
-        case ..<20: return 0.4
-        default: return 0.1
+        case ..<20: return 0.3
+        default: return 0
         }
     }
 }
